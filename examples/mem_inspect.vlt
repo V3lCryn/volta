@@ -36,9 +36,9 @@ fn demo_struct_dump()
   let version = mem_read_u32(ptr_add(p, 8))
   let flags   = mem_read_u32(ptr_add(p, 12))
   let sz      = mem_read_u64(ptr_add(p, 16))
-  print("  magic=0x" .. hex(magic) ..
+  print("  magic=" .. hex(magic) ..
         "  version=" .. int_to_str(version) ..
-        "  flags=0x" .. hex(flags) ..
+        "  flags=" .. hex(flags) ..
         "  size=" .. int_to_str(sz))
 end
 
@@ -114,10 +114,10 @@ fn demo_rw_roundtrip()
   let r32 = mem_read_u32(ptr_add(buf, 4))
   let r64 = mem_read_u64(ptr_add(buf, 8))
 
-  print("  u8  @ +0  = 0x" .. hex(r8))
-  print("  u16 @ +2  = 0x" .. hex(r16))
-  print("  u32 @ +4  = 0x" .. hex(r32))
-  print("  u64 @ +8  = 0x" .. hex(r64))
+  print("  u8  @ +0  = " .. hex(r8))
+  print("  u16 @ +2  = " .. hex(r16))
+  print("  u32 @ +4  = " .. hex(r32))
+  print("  u64 @ +8  = " .. hex(r64))
 
   free(buf)
 end
@@ -205,7 +205,7 @@ fn demo_mmio_sim()
   let status = mem_read_u32(sr)
   if status & 0x2 != 0 do
     let raw = mem_read_u32(base) & 0xFFF
-    print("  ADC EOC set — DR sample = " .. int_to_str(raw) .. " (0x" .. hex(raw) .. ")")
+    print("  ADC EOC set — DR sample = " .. int_to_str(raw) .. " (" .. hex(raw) .. ")")
   end
 
   print("  Register bank dump (base = " .. mem_addr_str(base) .. "):")
