@@ -10,11 +10,10 @@
 // No external dependencies — JSON is hand-built/parsed with the tiny
 // helpers below.  The compiler pipeline runs in-process.
 
-use std::collections::HashSet;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
-use crate::{ast, emit, lexer, parser, sema};
+use crate::{lexer, parser, sema};
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 

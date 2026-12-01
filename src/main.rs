@@ -187,7 +187,7 @@ fn try_run_file(input_path: &Path, extra_args: &[String], do_run: bool) -> Resul
 
     // Detect which optional runtime sections were emitted
     let uses_pg  = c_code.contains("#include <libpq-fe.h>");
-    let uses_net = c_code.contains("#include <sys/socket.h>");
+    let _uses_net = c_code.contains("#include <sys/socket.h>");
 
     fs::write(&c_path, &c_code).map_err(|e| VoltaError::Io {
         path:   c_path.display().to_string(),

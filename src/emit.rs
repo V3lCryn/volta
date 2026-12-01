@@ -11,6 +11,7 @@ pub struct EmitError {
 }
 
 impl EmitError {
+    #[allow(dead_code)]
     fn new(msg: impl Into<String>) -> Self { EmitError { msg: msg.into() } }
 }
 
