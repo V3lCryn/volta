@@ -432,7 +432,14 @@ impl Checker {
                     if !is_array_ann && !is_fnptr_ann && !is_ptr_ann
                        && ann_ty != VType::Unknown && val_ty != VType::Unknown
                        && ann_ty != val_ty && val_ty != VType::Nil {
-                        let ok = matches!((&ann_ty, &val_ty), (VType::Float, VType::Int) | (VType::Int, VType::Float));
+                        let ok = matches!((&ann_ty, &val_ty),
+                            (VType::Float,       VType::Int)        |
+                            (VType::Int,         VType::Float)       |
+                            (VType::Ptr,         VType::Pointer(_))  | // *T → void*
+                            (VType::Pointer(_),  VType::Ptr)         | // void* → *T
+                            (VType::Ptr,         VType::Struct(_))   | // struct addr → void*
+                            (VType::Ptr,         VType::Int)           // int → void* (ptr_from_int)
+                        );
                         if !ok {
                             self.errors.push(SemaError::new(
                                 format!("type mismatch: '{}' declared as '{}' but got '{}'",
@@ -589,9 +596,17 @@ impl Checker {
                     if ret_ty != VType::Unknown && *expected != VType::Unknown
                        && ret_ty != *expected {
                         let ok = matches!((expected, &ret_ty),
-                            (VType::Float, VType::Int) | (VType::Int, VType::Float) |
-                            (VType::Result, _) | (_, VType::Result) |
-                            (VType::Ptr, VType::Nil) | (VType::Nil, VType::Ptr));
+                            (VType::Float,      VType::Int)       |
+                            (VType::Int,        VType::Float)      |
+                            (VType::Result,     _)                 |
+                            (_,                 VType::Result)     |
+                            (VType::Ptr,        VType::Nil)        |
+                            (VType::Nil,        VType::Ptr)        |
+                            (VType::Ptr,        VType::Pointer(_)) | // return *T from ptr fn
+                            (VType::Pointer(_), VType::Ptr)        | // return void* from *T fn
+                            (VType::Ptr,        VType::Struct(_))  | // return &struct from ptr fn
+                            (VType::Ptr,        VType::Int)          // return int as ptr
+                        );
                         if !ok {
                             self.errors.push(SemaError::new(
                                 format!("return type mismatch: expected '{}', got '{}'",
