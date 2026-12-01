@@ -154,6 +154,22 @@ fn run_file(input_path: &Path, extra_args: &[String], do_run: bool) {
 }
 
 fn try_run_file(input_path: &Path, extra_args: &[String], do_run: bool) -> Result<(), VoltaError> {
+    // Extract --target <triple> from extra_args (don't pass it to the binary)
+    let mut target: Option<String> = None;
+    let mut run_args: Vec<&String> = Vec::new();
+    let mut i = 0;
+    while i < extra_args.len() {
+        if extra_args[i] == "--target" {
+            if let Some(t) = extra_args.get(i + 1) {
+                target = Some(t.clone());
+                i += 2;
+                continue;
+            }
+        }
+        run_args.push(&extra_args[i]);
+        i += 1;
+    }
+
     let dir  = input_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let stem = input_path
         .file_stem()
@@ -169,31 +185,59 @@ fn try_run_file(input_path: &Path, extra_args: &[String], do_run: bool) -> Resul
 
     let c_code = compile_file(input_path)?;
 
+    // Detect which optional runtime sections were emitted
+    let uses_pg  = c_code.contains("#include <libpq-fe.h>");
+    let uses_net = c_code.contains("#include <sys/socket.h>");
+
     fs::write(&c_path, &c_code).map_err(|e| VoltaError::Io {
         path:   c_path.display().to_string(),
         detail: e.to_string(),
     })?;
 
-    let compiler = if which("clang") { "clang" } else { "cc" };
+    // Choose compiler: respect target triple, then env VOLTA_CC, then clang/cc
+    let compiler = pick_compiler(target.as_deref());
 
     let bin_str = bin_path.to_str().unwrap_or("a.out");
     let c_str   = c_path.to_str().unwrap_or("out.c");
 
-    let output = Command::new(compiler)
-        .args([
-            "-o", bin_str, c_str,
-            "-std=c99",
-            "-Wno-unused-function",
-            "-Wno-unused-variable",
-            "-Wno-int-conversion",
-            "-lm",
-            "-I/usr/local/opt/libpq/include",
-            "-L/usr/local/opt/libpq/lib",
-            "-lpq",
-        ])
+    let mut cc_args: Vec<String> = vec![
+        "-o".into(), bin_str.into(), c_str.into(),
+        "-std=c99".into(),
+        "-Wno-unused-function".into(),
+        "-Wno-unused-variable".into(),
+        "-Wno-int-conversion".into(),
+        "-lm".into(),
+    ];
+
+    // Add target-specific flags
+    if let Some(ref triple) = target {
+        cc_args.push(format!("--target={}", triple));
+        // Promote common triple aliases to -march flags where helpful
+        if triple.contains("aarch64") {
+            cc_args.push("-march=armv8-a".into());
+        }
+        // Allow overriding sysroot via VOLTA_SYSROOT env var
+        if let Ok(sysroot) = env::var("VOLTA_SYSROOT") {
+            cc_args.push(format!("--sysroot={}", sysroot));
+        }
+    }
+
+    // libpq: only link when program uses pg_* builtins
+    if uses_pg {
+        // Try pkg-config first; fall back to bare -lpq
+        let pq_flags = pkg_config_libs("libpq");
+        if pq_flags.is_empty() {
+            cc_args.push("-lpq".into());
+        } else {
+            cc_args.extend(pq_flags);
+        }
+    }
+
+    let output = Command::new(&compiler)
+        .args(&cc_args)
         .output()
         .map_err(|e| VoltaError::Io {
-            path:   compiler.to_string(),
+            path:   compiler.clone(),
             detail: format!("could not start C compiler: {}", e),
         })?;
 
@@ -208,7 +252,7 @@ fn try_run_file(input_path: &Path, extra_args: &[String], do_run: bool) -> Resul
     if do_run {
         let abs_bin = bin_path.canonicalize().unwrap_or_else(|_| bin_path.clone());
         let run_status = Command::new(&abs_bin)
-            .args(extra_args)
+            .args(&run_args)
             .status()
             .map_err(|e| VoltaError::Io {
                 path:   abs_bin.display().to_string(),
@@ -373,13 +417,21 @@ fn print_help() {
     println!("\x1b[1mVolta\x1b[0m {} — a scripting language that compiles to C", VERSION);
     println!();
     println!("\x1b[1mUSAGE\x1b[0m");
-    println!("  volta <file.vlt>           compile and run");
-    println!("  volta run <file.vlt>       compile and run");
-    println!("  volta build <file.vlt>     compile only");
-    println!("  volta new <project>        create a new project");
-    println!("  volta --version            show version");
-    println!("  volta lsp                  start LSP server (for editors)");
-    println!("  volta --help               show this message");
+    println!("  volta <file.vlt>                        compile and run");
+    println!("  volta run <file.vlt>                    compile and run");
+    println!("  volta build <file.vlt>                  compile only");
+    println!("  volta build <file.vlt> --target TRIPLE  cross-compile");
+    println!("  volta new <project>                     create a new project");
+    println!("  volta --version                         show version");
+    println!("  volta lsp                               start LSP server (for editors)");
+    println!("  volta --help                            show this message");
+    println!();
+    println!("\x1b[1mCROSS-COMPILE TARGETS\x1b[0m");
+    println!("  aarch64-linux-gnu     ARM64 Linux (glibc) — Volta One target");
+    println!("  aarch64-linux-musl    ARM64 Linux (musl)  — embedded / small");
+    println!("  x86_64-linux-gnu      x86-64 Linux");
+    println!("  Set VOLTA_CC=<compiler> to override compiler selection.");
+    println!("  Set VOLTA_SYSROOT=<path> to pass --sysroot to the cross-compiler.");
     println!();
     println!("\x1b[1mEXAMPLES\x1b[0m");
     println!("  volta hello.vlt");
@@ -392,4 +444,41 @@ fn print_help() {
 fn which(cmd: &str) -> bool {
     Command::new("which").arg(cmd).output()
         .map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Choose the C compiler for a given optional target triple.
+/// Priority: VOLTA_CC env var → <triple>-gcc if cross-compiling → clang → cc
+fn pick_compiler(target: Option<&str>) -> String {
+    if let Ok(cc) = env::var("VOLTA_CC") {
+        return cc;
+    }
+    if let Some(triple) = target {
+        // For cross-compilation try the prefixed GCC first
+        let cross = format!("{}-gcc", triple);
+        if which(&cross) { return cross; }
+        // Also try without the vendor component: aarch64-linux-gnu-gcc from aarch64-unknown-linux-gnu
+        let parts: Vec<&str> = triple.splitn(4, '-').collect();
+        if parts.len() >= 3 {
+            let short = format!("{}-{}-gcc", parts[0], parts[parts.len()-1]);
+            if which(&short) { return short; }
+        }
+    }
+    if which("clang") { return "clang".into(); }
+    "cc".into()
+}
+
+/// Run pkg-config for a library and return linker flags, or empty vec on failure.
+fn pkg_config_libs(lib: &str) -> Vec<String> {
+    let out = Command::new("pkg-config")
+        .args(["--libs", lib])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }

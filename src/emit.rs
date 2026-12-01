@@ -77,7 +77,8 @@ impl Emitter {
         self.line("#include <stdarg.h>");
         self.line("#include <math.h>");
         self.line("");
-        self.emit_runtime();
+        let (uses_net, uses_pg) = Self::scan_uses(prog);
+        self.emit_runtime(uses_net, uses_pg);
 
         // First pass: collect all type info
         // Register runtime struct types so resolve_ty recognises them
@@ -299,13 +300,14 @@ impl Emitter {
 
     // ── Runtime ───────────────────────────────────────────────────────────────
 
-    fn emit_runtime(&mut self) {
+    fn emit_runtime(&mut self, uses_net: bool, uses_pg: bool) {
         self.line("// ── Volta runtime ──────────────────────────────────────────");
         self.line("static char _vbuf[131072]; static int _vpos = 0;");
         // String concat
         self.line("static const char* _concat(const char* a, const char* b) {");
-        self.line("    int la=(int)strlen(a),lb=(int)strlen(b); char* d=_vbuf+_vpos;");
-        self.line("    if(_vpos+la+lb+1>131072)_vpos=0;");
+        self.line("    int la=(int)strlen(a),lb=(int)strlen(b);");
+        self.line("    if(_vpos+la+lb+1>(int)sizeof(_vbuf))_vpos=0;");
+        self.line("    char* d=_vbuf+_vpos;");
         self.line("    memcpy(d,a,la); memcpy(d+la,b,lb); d[la+lb]='\\0'; _vpos+=la+lb+1; return d;");
         self.line("}");
         // print
@@ -403,8 +405,8 @@ impl Emitter {
         self.line(r#"    char*d=_vbuf+_vpos;int64_t pre=p-s,fl=strlen(from),tl=strlen(to);"#);
         self.line(r#"    memcpy(d,s,pre);memcpy(d+pre,to,tl);strcpy(d+pre+tl,p+fl);"#);
         self.line(r#"    int64_t total=pre+tl+strlen(p+fl);_vpos=(_vpos+total+1)%131072;return d;}"#);
-        self.line(r#"static int64_t _vdiv(int64_t a,int64_t b){if(b==0){fprintf(stderr,"volta runtime error: division by zero\n");exit(1);}return a/b;}"#);
-        self.line(r#"static int64_t _vmod(int64_t a,int64_t b){if(b==0){fprintf(stderr,"volta runtime error: modulo by zero\n");exit(1);}return a%b;}"#);
+        self.line(r#"static int64_t _vdiv(int64_t a,int64_t b){if(b==0){fprintf(stderr,"volta runtime error: division by zero\n");exit(1);}if(a==INT64_MIN&&b==-1){fprintf(stderr,"volta runtime error: integer overflow (INT64_MIN / -1)\n");exit(1);}return a/b;}"#);
+        self.line(r#"static int64_t _vmod(int64_t a,int64_t b){if(b==0){fprintf(stderr,"volta runtime error: modulo by zero\n");exit(1);}if(a==INT64_MIN&&b==-1)return 0;return a%b;}"#);
         self.line(r#"static double entropy(const char* s){"#);
         self.line(r#"    int64_t freq[256]={0},len=(int64_t)strlen(s);if(len==0)return 0.0;"#);
         self.line(r#"    for(int64_t i=0;i<len;i++)freq[(unsigned char)s[i]]++;"#);
@@ -427,6 +429,8 @@ impl Emitter {
         // Use file_size() to get the byte count. Returns NULL on error.
         self.line(r#"static void* file_read_bin(const char*path){FILE*f=fopen(path,"rb");if(!f)return NULL;fseek(f,0,SEEK_END);long sz=ftell(f);rewind(f);if(sz<=0){fclose(f);return NULL;}void*buf=malloc((size_t)sz);if(!buf){fclose(f);return NULL;}fread(buf,1,(size_t)sz,f);fclose(f);return buf;}"#);
         self.line(r#"static const char* file_readline(const char* path,int64_t n){FILE*f=fopen(path,"r");if(!f)return "";char line[4096];int64_t i=0;while(i<=n&&fgets(line,sizeof(line),f)){if(i==n){fclose(f);char*d=_vbuf+_vpos;int len=strlen(line);if(len>0&&line[len-1]=='\n')line[--len]=0;memcpy(d,line,len+1);_vpos=(_vpos+len+1)%131072;return d;}i++;}fclose(f);return "";}"#);
+        if uses_net {
+        self.line(r#"#if !defined(_WIN32)"#);
         self.line(r#"#include <sys/socket.h>"#);
         self.line(r#"#include <netinet/in.h>"#);
         self.line(r#"#include <arpa/inet.h>"#);
@@ -441,7 +445,10 @@ impl Emitter {
         self.line(r#"static void tcp_close(int64_t fd){close((int)fd);}"#);
         self.line(r#"static bool tcp_ok(int64_t fd){return fd>=0;}"#);
         self.line(r#"static const char* tcp_peer_ip(int64_t fd){struct sockaddr_in a={0};socklen_t l=sizeof(a);getpeername((int)fd,(struct sockaddr*)&a,&l);char*d=_vbuf+_vpos;inet_ntop(AF_INET,&a.sin_addr,d,64);_vpos=(_vpos+64)%131072;return d;}"#);
+        self.line(r#"#endif /* !_WIN32 */"#);
+        } // uses_net
         // ── PostgreSQL via libpq ─────────────────────────────────────
+        if uses_pg {
         self.line(r#"#include <libpq-fe.h>"#);
         self.line(r#"static PGconn* _pg_conn=NULL;"#);
         self.line(r#"static bool pg_connect(const char* connstr){_pg_conn=PQconnectdb(connstr);return PQstatus(_pg_conn)==CONNECTION_OK;}"#);
@@ -456,6 +463,7 @@ impl Emitter {
         self.line(r#"static void pg_free(void){if(_pg_res){PQclear(_pg_res);_pg_res=NULL;}}"#);
         self.line(r#"static bool pg_exec(const char* sql){if(!_pg_conn)return false;PGresult*r=PQexec(_pg_conn,sql);bool ok=PQresultStatus(r)==PGRES_COMMAND_OK||PQresultStatus(r)==PGRES_TUPLES_OK;PQclear(r);return ok;}"#);
         self.line(r#"static const char* pg_escape(const char* s){static char buf[8192];size_t err;PQescapeStringConn(_pg_conn,buf,s,strlen(s),NULL);(void)err;return buf;}"#);
+        } // uses_pg
         // ── Hash map (separate chaining, FNV-1a, string keys) ────────
         self.line(r#"typedef struct _VMapNode{const char*key;void*val;struct _VMapNode*next;}_VMapNode;"#);
         self.line(r#"typedef struct{_VMapNode**buckets;int64_t cap;int64_t len;}VMap;"#);
@@ -499,7 +507,7 @@ impl Emitter {
         // ── str utilities missing from earlier runtime ────────────────────
         self.line(r#"static const char* str_upper(const char*s){int64_t l=(int64_t)strlen(s);char*d=_vbuf+_vpos;for(int64_t i=0;i<l;i++)d[i]=(char)toupper((unsigned char)s[i]);d[l]='\0';_vpos=(_vpos+l+1)%131072;return d;}"#);
         self.line(r#"static const char* str_lower(const char*s){int64_t l=(int64_t)strlen(s);char*d=_vbuf+_vpos;for(int64_t i=0;i<l;i++)d[i]=(char)tolower((unsigned char)s[i]);d[l]='\0';_vpos=(_vpos+l+1)%131072;return d;}"#);
-        self.line(r#"static const char* str_repeat(const char*s,int64_t n){int64_t sl=(int64_t)strlen(s),tot=sl*n;char*d=_vbuf+_vpos;for(int64_t i=0;i<n&&tot<65000;i++)memcpy(d+i*sl,s,sl);d[tot]='\0';_vpos=(_vpos+tot+1)%131072;return d;}"#);
+        self.line(r#"static const char* str_repeat(const char*s,int64_t n){if(n<=0)return "";int64_t sl=(int64_t)strlen(s),tot=sl*n;if(tot>=65000)tot=65000-1;char*d=_vbuf+_vpos;for(int64_t i=0;i<n&&i*sl<65000;i++)memcpy(d+i*sl,s,sl);d[tot]='\0';_vpos=(_vpos+tot+1)%131072;return d;}"#);
         // ── Bionic / real-time stdlib ─────────────────────────────────────────
         // Precision timing
         self.line(r#"static int64_t ticks(void){struct timespec _ts;clock_gettime(CLOCK_MONOTONIC,&_ts);return (int64_t)_ts.tv_sec*1000000000LL+(int64_t)_ts.tv_nsec;}"#);
@@ -610,6 +618,104 @@ impl Emitter {
         self.line(r#"static const char* mem_addr_str(const void*p){char*d=_vbuf+_vpos;int k=snprintf(d,32,"0x%016llx",(unsigned long long)(uintptr_t)p);_vpos=(_vpos+k+1)%131072;return d;}"#);
         self.line("// ───────────────────────────────────────────────────────────");
         self.line("");
+    }
+
+    // ── Builtin-usage prescan ─────────────────────────────────────────────────
+    // Returns (uses_net, uses_pg) for conditional runtime section emission.
+
+    fn scan_uses(prog: &Program) -> (bool, bool) {
+        let mut net = false;
+        let mut pg  = false;
+        for stmt in &prog.stmts {
+            Self::scan_stmt(stmt, &mut net, &mut pg);
+        }
+        (net, pg)
+    }
+
+    fn scan_stmt(stmt: &Stmt, net: &mut bool, pg: &mut bool) {
+        match stmt {
+            Stmt::FnDef(f) => {
+                for s in &f.body { Self::scan_stmt(s, net, pg); }
+            }
+            Stmt::Let { value, .. } => Self::scan_expr(value, net, pg),
+            Stmt::Assign { value, .. } => Self::scan_expr(value, net, pg),
+            Stmt::ExprStmt(e) => Self::scan_expr(e, net, pg),
+            Stmt::Return(Some(e)) => Self::scan_expr(e, net, pg),
+            Stmt::Defer { expr, .. } => Self::scan_expr(expr, net, pg),
+            Stmt::If { cond, then_body, else_ifs, else_body, .. } => {
+                Self::scan_expr(cond, net, pg);
+                for s in then_body { Self::scan_stmt(s, net, pg); }
+                for (c, body) in else_ifs {
+                    Self::scan_expr(c, net, pg);
+                    for s in body { Self::scan_stmt(s, net, pg); }
+                }
+                if let Some(eb) = else_body {
+                    for s in eb { Self::scan_stmt(s, net, pg); }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                Self::scan_expr(cond, net, pg);
+                for s in body { Self::scan_stmt(s, net, pg); }
+            }
+            Stmt::For { iter, body, .. } => {
+                Self::scan_expr(iter, net, pg);
+                for s in body { Self::scan_stmt(s, net, pg); }
+            }
+            Stmt::ForIndex { iter, body, .. } => {
+                Self::scan_expr(iter, net, pg);
+                for s in body { Self::scan_stmt(s, net, pg); }
+            }
+            Stmt::Critical { body, .. } => {
+                for s in body { Self::scan_stmt(s, net, pg); }
+            }
+            Stmt::Match { expr, arms, .. } => {
+                Self::scan_expr(expr, net, pg);
+                for arm in arms {
+                    for s in &arm.body { Self::scan_stmt(s, net, pg); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_expr(expr: &Expr, net: &mut bool, pg: &mut bool) {
+        match expr {
+            Expr::Call { name, args } => {
+                if name.starts_with("tcp_") { *net = true; }
+                if name.starts_with("pg_")  { *pg  = true; }
+                for a in args { Self::scan_expr(a, net, pg); }
+            }
+            Expr::MethodCall { target, args, .. } => {
+                Self::scan_expr(target, net, pg);
+                for a in args { Self::scan_expr(a, net, pg); }
+            }
+            Expr::BinOp { left, right, .. } => {
+                Self::scan_expr(left, net, pg);
+                Self::scan_expr(right, net, pg);
+            }
+            Expr::UnaryOp { expr, .. } => Self::scan_expr(expr, net, pg),
+            Expr::Index { target, index } => {
+                Self::scan_expr(target, net, pg);
+                Self::scan_expr(index, net, pg);
+            }
+            Expr::Field { target, .. } => Self::scan_expr(target, net, pg),
+            Expr::Cast { expr, .. } => Self::scan_expr(expr, net, pg),
+            Expr::Try(e) => Self::scan_expr(e, net, pg),
+            Expr::Closure { body, .. } => {
+                for s in body { Self::scan_stmt(s, net, pg); }
+            }
+            Expr::Array(elems) => {
+                for e in elems { Self::scan_expr(e, net, pg); }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields { Self::scan_expr(e, net, pg); }
+            }
+            Expr::Range { start, end, .. } => {
+                Self::scan_expr(start, net, pg);
+                Self::scan_expr(end, net, pg);
+            }
+            _ => {}
+        }
     }
 
     // ── Type resolution ───────────────────────────────────────────────────────
@@ -974,12 +1080,14 @@ impl Emitter {
         self.indent += 1;
         let prev_result_fn = self.in_result_fn;
         self.in_result_fn  = f.ret_ty.as_deref() == Some("Result");
+        let saved_vars = self.var_types.clone(); // prevent stale type leakage between fns
         for p in &f.params {
             if let Some(ty) = &p.ty {
                 self.var_types.insert(p.name.clone(), ty.clone());
             }
         }
         self.emit_body_with_defers(&f.body, &ret.clone());
+        self.var_types    = saved_vars;
         self.in_result_fn = prev_result_fn;
         self.indent -= 1;
         self.line("}");
