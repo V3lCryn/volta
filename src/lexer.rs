@@ -136,6 +136,21 @@ impl<'a> Lexer<'a> {
                     Some(b'\\') => s.push('\\'),
                     Some(b'0')  => s.push('\0'),
                     Some(b'{')  => s.push('{'),
+                    Some(b'x')  => {
+                        // \xNN — two hex digits
+                        let hi = self.advance();
+                        let lo = self.advance();
+                        match (hi, lo) {
+                            (Some(h), Some(l)) if (h as char).is_ascii_hexdigit() && (l as char).is_ascii_hexdigit() => {
+                                let val = u8::from_str_radix(&format!("{}{}", h as char, l as char), 16).unwrap();
+                                s.push(val as char);
+                            }
+                            _ => return Err(LexError::new(
+                                "\\x escape requires exactly two hex digits",
+                                self.line, self.col, &self.lines,
+                            )),
+                        }
+                    },
                     other => return Err(LexError::new(
                         &format!("unknown escape \\{}", other.map(|c| c as char).unwrap_or('?')),
                         self.line, self.col, &self.lines,
