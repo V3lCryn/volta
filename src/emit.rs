@@ -1897,6 +1897,7 @@ impl Emitter {
         const CONFLICTS: &[&str] = &[
             "abs","max","min","pow","log","sqrt","ceil","floor","round",
             "sin","cos","tan","exp","atoi","atof","rand","time","exit",
+            "main", // user fn main() → _volt_main to avoid colliding with int main()
         ];
         if CONFLICTS.contains(&name) { format!("volta_{}", name) } else { name.to_string() }
     }
